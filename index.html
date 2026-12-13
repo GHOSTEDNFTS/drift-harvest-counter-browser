@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drift Watchlist</title>
+<style>
+  :root { color-scheme: dark; --ink: #edf1e1; --dim: #a5b3a4; --line: #39483e; --accent: #d8eea2; background: #121c19; color: var(--ink); font: 16px/1.5 "Trebuchet MS", sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: radial-gradient(ellipse at 95% 0, #233d30, transparent 44rem); min-height: 100vh; }
+  main { width: min(1040px, 100% - 2rem); margin: auto; padding: clamp(2rem, 8vw, 6rem) 0; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: 1.25rem; margin-bottom: 1.75rem; }
+  h1 { font: 500 clamp(2.8rem, 7vw, 5.6rem)/1 Georgia, serif; letter-spacing: -.055em; margin: 0 0 .65rem; }
+  h2 { font: 500 1.65rem/1.2 Georgia, serif; margin: 0 0 1rem; }
+  p { margin: .3rem 0; color: var(--dim); }
+  .layout { display: grid; grid-template-columns: minmax(15rem, 1fr) minmax(0, 2fr); gap: 2rem; }
+  form { padding: 1.25rem; border: 1px solid var(--line); border-top: 3px solid var(--accent); background: #182520; align-self: start; }
+  label { display: block; font-size: .88rem; margin-bottom: .75rem; }
+  input, select, button { color: inherit; font: inherit; border: 1px solid #566c5c; border-radius: .15rem; background: #101c16; padding: .5rem .65rem; }
+  input:not([type=checkbox]), select { display: block; width: 100%; margin-top: .25rem; }
+  input[type=checkbox] { accent-color: var(--accent); }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .primary { background: var(--accent); border-color: var(--accent); color: #172316; font-weight: bold; width: 100%; }
+  .filters { display: grid; grid-template-columns: 1fr 1fr; gap: 0 1rem; }
+  .filters .toggle { grid-column: 1 / -1; font-weight: bold; color: var(--accent); }
+  .table { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: .55rem .4rem; text-align: left; border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-size: .78rem; font-weight: normal; }
+  td:first-child { font: 1rem Consolas, monospace; white-space: nowrap; }
+  td[data-qualified=true] { color: var(--accent); }
+  .actions { display: flex; gap: .55rem; flex-wrap: wrap; margin-top: 1rem; }
+  .summary, .actions button { font-size: .85rem; }
+  #feedback { color: var(--accent); }
+  details { margin-top: 1.75rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+  summary { cursor: pointer; color: var(--accent); }
+  #landing-report { margin-top: 1rem; padding: .85rem; }
+  #landing-report label { max-width: 12rem; }
+  @media (max-width: 690px) { .layout { grid-template-columns: 1fr; gap: 1.5rem; } }
+</style>
+<main>
+  <header>
+    <h1>Drift Watchlist</h1>
+    <p>Player reports from the Orbit panel. Check when a deed was last seen before setting a course.</p>
+  </header>
+  <div class="layout">
+    <form id="report">
+      <h2>Log a sighting</h2>
+      <label>Deed ID<input id="deed" inputmode="numeric" pattern="[0-9]{1,6}" placeholder="44004" required></label>
+      <label>Harvest condition
+        <select id="condition" required>
+          <option value="">Choose a condition</option>
+          <option>Untouched</option><option>Healthy</option><option>Recovering</option><option>Strained</option><option>Depleted</option>
+        </select>
+      </label>
+      <label>Observed at <small>(leave blank for now)</small><input id="observed" type="datetime-local"></label>
+      <button class="primary" type="submit">Save sighting</button>
+    </form>
+    <section aria-labelledby="reports-title">
+      <h2 id="reports-title">Reported deeds</h2>
+      <div class="filters">
+        <label class="toggle"><input id="recovering" type="checkbox" checked> Recovering or better · 35%+</label>
+        <label>Find deed<input id="search" type="search" inputmode="numeric" placeholder="Deed ID"></label>
+        <label>Report age
+          <select id="age">
+            <option value="15">Last 15 minutes</option>
+            <option value="30">Last 30 minutes</option>
+            <option value="60">Last hour</option>
+            <option value="0">Any age</option>
+          </select>
+        </label>
+      </div>
+      <p class="summary" id="summary" aria-live="polite"></p>
+      <div class="table">
+        <table>
+          <thead><tr><th scope="col">Deed</th><th scope="col">Harvest condition</th><th scope="col">Last seen</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div class="actions">
+        <button id="export" type="button">Export reports</button>
+        <button id="import" type="button">Import reports</button>
+        <input id="file" type="file" accept=".json,application/json" hidden>
+      </div>
+      <p class="summary">Share an export with your group. Imports keep the newest report for each deed.</p>
+      <p class="summary" id="feedback" role="status"></p>
+      <details>
+        <summary>Read landing logs</summary>
+        <p class="summary">Choose M2Development.log from %LOCALAPPDATA%\M2Development\Saved\Logs. The browser reads it locally. Reopen the log after restarting the game.</p>
+        <div class="actions">
+          <button id="watch-log" type="button">Watch a log</button>
+          <button id="stop-log" type="button" disabled>Stop watching</button>
+          <button id="read-log" type="button">Read a snapshot</button>
+          <input id="log-file" type="file" accept=".log,.txt" hidden>
+        </div>
+        <p class="summary" id="log-status" role="status"></p>
+        <form id="landing-report" hidden>
+          <p id="landing-count"></p>
+          <label>Deed ID shown in game<input id="landing-deed" inputmode="numeric" pattern="[0-9]{1,6}" required></label>
+          <button type="submit">Attach observation to deed</button>
+          <p class="summary">Node counts are local observations. Use Orbit reports for the 35%+ filter.</p>
+        </form>
+        <div class="table">
+          <table id="landings" hidden>
+            <thead><tr><th scope="col">Deed</th><th scope="col">Harvestable nodes observed</th><th scope="col">Resource types</th><th scope="col">Seen at</th></tr></thead>
+            <tbody id="landing-rows"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+  </div>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const phases = new Set(["Untouched", "Healthy", "Recovering", "Strained", "Depleted"]);
+  const qualifying = new Set(["Untouched", "Healthy", "Recovering"]);
+  const storageKey = "drift-watchlist-v1";
+  const landingKey = "drift-watchlist-landings-v1";
+  let reports = new Map();
+  let landings = new Map();
+  let landing = null;
+  let logHandle = null;
+  let logFileStamp = "";
+
+  function normalize(entry) {
+    if (!entry || !/^\d{1,6}$/.test(String(entry.deed)) || Number(entry.deed) > 100000 ||
+        !phases.has(entry.condition) || !Number.isInteger(entry.observed) ||
+        entry.observed <= 0 || entry.observed > Date.now()) {
+      throw new Error("Report needs a deed ID, a known condition, and a past or current observation time.");
+    }
+    return { deed: Number(entry.deed), condition: entry.condition, observed: entry.observed };
+  }
+
+  function merge(entries) {
+    if (!Array.isArray(entries)) throw new Error("This file does not contain a report list.");
+    const merged = new Map(reports);
+    for (const entry of entries.map(normalize)) {
+      const current = merged.get(entry.deed);
+      if (!current || current.observed < entry.observed) merged.set(entry.deed, entry);
+    }
+    return merged;
+  }
+
+  function save(entries) {
+    reports = merge(entries);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify([...reports.values()]));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function render() {
+    const now = Date.now();
+    const age = Number(byId("age").value);
+    const query = byId("search").value.trim().replace(/^#/, "");
+    const all = [...reports.values()];
+    const visible = all.filter(entry =>
+      (!query || String(entry.deed).includes(query)) &&
+      (!byId("recovering").checked || qualifying.has(entry.condition)) &&
+      (!age || now - entry.observed <= age * 60_000)
+    ).sort((a, b) => b.observed - a.observed || a.deed - b.deed);
+    const rows = visible.map(entry => {
+      const row = document.createElement("tr");
+      row.insertCell().textContent = "#" + entry.deed;
+      const status = row.insertCell();
+      status.textContent = entry.condition;
+      status.dataset.qualified = qualifying.has(entry.condition);
+      const seen = row.insertCell();
+      const minutes = Math.floor((now - entry.observed) / 60_000);
+      seen.textContent = minutes ? minutes + "m ago" : "Just now";
+      seen.title = new Date(entry.observed).toLocaleString();
+      return row;
+    });
+    byId("rows").replaceChildren(...rows);
+    let message = visible.length + " shown · " + all.length + " deeds reported.";
+    if (!all.length) message = "No sightings yet. Add one or import a report file.";
+    else if (query && !all.some(entry => String(entry.deed).includes(query))) message = "Unknown. No sighting matches that deed ID.";
+    else if (!visible.length) message = "No sightings match. Try changing the status or age filter.";
+    byId("summary").textContent = message;
+    byId("export").disabled = !all.length;
+  }
+
+  for (const id of ["search", "age", "recovering"]) byId(id).addEventListener("input", render);
+  byId("report").addEventListener("submit", event => {
+    event.preventDefault();
+    try {
+      const observed = byId("observed").value;
+      const persisted = save([{
+        deed: byId("deed").value,
+        condition: byId("condition").value,
+        observed: observed ? new Date(observed).getTime() : Date.now()
+      }]);
+      byId("feedback").textContent = persisted ? "Watchlist updated. Newer sightings take priority." : "Saved for this tab. Export before closing to keep the report.";
+      event.target.reset();
+      render();
+    } catch (error) {
+      byId("feedback").textContent = error.message;
+    }
+  });
+  byId("export").addEventListener("click", () => {
+    const link = document.createElement("a");
+    const payload = { version: 1, reports: [...reports.values()] };
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
+    link.download = "drift-sightings.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  });
+  byId("import").addEventListener("click", () => byId("file").click());
+  byId("file").addEventListener("change", async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    try {
+      const payload = JSON.parse(await file.text());
+      if (payload?.version !== 1) throw new Error("Choose a Drift Watchlist export.");
+      const persisted = save(payload.reports);
+      render();
+      byId("feedback").textContent = persisted ? "Reports imported. Newer sightings take priority." : "Imported for this tab. Export before closing to keep the reports.";
+    } catch (error) {
+      byId("feedback").textContent = "Import failed. " + error.message;
+    } finally {
+      event.target.value = "";
+    }
+  });
+
+  function parseLanding(log) {
+    let sample = null;
+    for (const line of log.split("\n")) {
+      const timestamp = line.match(/^\[(\d{4})\.(\d\d)\.(\d\d)-(\d\d)\.(\d\d)\.(\d\d):(\d{3})\]/);
+      if (!timestamp) continue;
+      const [, year, month, day, hour, minute, second, ms] = timestamp;
+      const time = Date.parse(`${year}-${month}-${day}T${hour}:${minute}:${second}.${ms}Z`);
+      if (!Number.isFinite(time)) continue;
+      if (line.includes("UEngine::LoadMap Load map complete ")) {
+        sample = line.includes("Load map complete /Game/Otherdeeds/Maps/Otherdeed_P")
+          ? { started: time, observed: time, nodes: new Map() }
+          : null;
+        continue;
+      }
+      if (!sample || time < sample.started) continue;
+      const update = line.match(/LogResourceHarvestPoint: \[([^\]]+)\] HP Update \(current = (-?\d+), harvestable = (true|false)\)/i);
+      const availability = line.match(/LogResourceHarvestPoint: \[([^\]]+)\] Harvestable updated \(Harvestable=(true|false)/i);
+      if (update) {
+        const resource = update[1].match(/RHP_(.+?)_C_\d+$/i)?.[1]?.replaceAll("_", " ");
+        sample.nodes.set(update[1], { hp: Number(update[2]), available: update[3].toLowerCase() === "true", resource });
+      } else if (availability && sample.nodes.has(availability[1])) {
+        sample.nodes.get(availability[1]).available = availability[2].toLowerCase() === "true";
+      } else {
+        continue;
+      }
+      sample.observed = time;
+    }
+    if (!sample) return null;
+    const initialized = [...sample.nodes.values()].filter(node => node.hp >= 0);
+    if (!initialized.length) return null;
+    const harvestable = initialized.filter(node => node.available);
+    return {
+      started: sample.started,
+      observed: sample.observed,
+      total: initialized.length,
+      available: harvestable.length,
+      resources: [...new Set(harvestable.map(node => node.resource).filter(Boolean))].sort()
+    };
+  }
+
+  function renderLandings() {
+    const rows = [...landings.values()].sort((a, b) => b.observed - a.observed).map(entry => {
+      const row = document.createElement("tr");
+      row.insertCell().textContent = "#" + entry.deed;
+      row.insertCell().textContent = entry.available + " of " + entry.total;
+      row.insertCell().textContent = entry.resources?.join(", ") || "—";
+      row.insertCell().textContent = new Date(entry.observed).toLocaleTimeString();
+      return row;
+    });
+    byId("landing-rows").replaceChildren(...rows);
+    byId("landings").hidden = !rows.length;
+  }
+
+  function saveLanding(entry) {
+    const previous = landings.get(entry.deed);
+    if (previous && entry.observed < previous.observed) return false;
+    landings.set(entry.deed, entry);
+    try {
+      localStorage.setItem(landingKey, JSON.stringify([...landings.values()]));
+    } catch {
+      byId("log-status").textContent = "Observation saved for this tab.";
+    }
+    renderLandings();
+    return true;
+  }
+
+  async function readLanding(file) {
+    const stamp = file.name + "/" + file.lastModified + "/" + file.size;
+    if (stamp === logFileStamp) return;
+    const next = parseLanding(await file.slice(-4 * 1024 * 1024).text());
+    if (next?.started !== landing?.started) byId("landing-deed").value = "";
+    landing = next;
+    logFileStamp = stamp;
+    byId("landing-report").hidden = !landing;
+    byId("log-status").textContent = landing
+      ? "Landing detected at " + new Date(landing.started).toLocaleTimeString() + "."
+      : "Waiting for a deed map and initialized harvest nodes.";
+    if (!landing) return;
+    const types = landing.resources.length ? " Available types: " + landing.resources.join(", ") + "." : "";
+    byId("landing-count").textContent = landing.available + " of " + landing.total + " initialized nodes marked harvestable." + types;
+    const linked = [...landings.values()].find(entry => entry.started === landing.started);
+    if (linked && linked.observed < landing.observed) saveLanding({ ...landing, deed: linked.deed });
+  }
+
+  function stopWatching() {
+    logHandle = null;
+    byId("stop-log").disabled = true;
+  }
+
+  async function refreshLog() {
+    const handle = logHandle;
+    if (!handle) return;
+    try {
+      const file = await handle.getFile();
+      if (logHandle === handle) await readLanding(file);
+    } catch {
+      stopWatching();
+      byId("log-status").textContent = "The live file is unavailable. Choose the current game log again.";
+    }
+  }
+
+  byId("watch-log").addEventListener("click", async () => {
+    if (!window.showOpenFilePicker) {
+      byId("log-status").textContent = "Live file watching is unavailable in this browser. Use Read a snapshot.";
+      return;
+    }
+    try {
+      [logHandle] = await window.showOpenFilePicker({ multiple: false });
+      byId("stop-log").disabled = false;
+      logFileStamp = "";
+      await refreshLog();
+    } catch (error) {
+      if (error.name !== "AbortError") byId("log-status").textContent = "Could not open a live file. Try Read a snapshot.";
+    }
+  });
+  byId("stop-log").addEventListener("click", () => {
+    stopWatching();
+    byId("log-status").textContent = "Stopped watching.";
+  });
+  byId("read-log").addEventListener("click", () => byId("log-file").click());
+  byId("log-file").addEventListener("change", async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    stopWatching();
+    try {
+      await readLanding(file);
+    } catch {
+      byId("log-status").textContent = "Could not read the selected file.";
+    } finally {
+      event.target.value = "";
+    }
+  });
+  byId("landing-report").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!landing) return;
+    const deed = Number(byId("landing-deed").value);
+    if (deed > 100000) {
+      byId("log-status").textContent = "Enter a deed number from 0 to 100000.";
+      return;
+    }
+    const linked = [...landings.values()].find(entry => entry.started === landing.started);
+    if (linked && linked.deed !== deed) {
+      byId("log-status").textContent = "This landing is already attached to #" + linked.deed + ".";
+      return;
+    }
+    byId("log-status").textContent = "Observation attached to #" + deed + ".";
+    if (!saveLanding({ ...landing, deed })) byId("log-status").textContent = "Already have a more recent observation for that deed.";
+  });
+  try {
+    const stored = JSON.parse(localStorage.getItem(landingKey) || "[]");
+    if (Array.isArray(stored)) landings = new Map(stored.map(entry => [entry.deed, entry]));
+  } catch {
+    byId("log-status").textContent = "Saved landing observations could not be loaded.";
+  }
+  try {
+    const stored = localStorage.getItem(storageKey);
+    if (stored) reports = merge(JSON.parse(stored));
+  } catch {
+    byId("feedback").textContent = "Local reports could not be loaded. You can import a saved export.";
+  }
+  render();
+  renderLandings();
+  setInterval(render, 15_000);
+  setInterval(refreshLog, 4_000);
+</script>
+</html>
