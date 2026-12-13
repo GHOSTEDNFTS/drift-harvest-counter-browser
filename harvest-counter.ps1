@@ -2,6 +2,7 @@ param(
     [string]$LogPath = (Join-Path $env:LOCALAPPDATA 'M2Development\Saved\Logs\M2Development.log'),
     [string]$GuideResource,
     [ValidateSet('N', 'E', 'S', 'W')][string]$GuideSector,
+    [switch]$HudOnly,
     [switch]$InspectLog
 )
 
@@ -12,6 +13,7 @@ $browseStarted = 'UEngine::Browse Started Browse:'
 $hpPattern = [regex]'LogResourceHarvestPoint: \[(?<node>[^\]]+)\] HP Update \(current = (?<hp>-?\d+), harvestable = (?<ready>true|false)\)'
 $readyPattern = [regex]'LogResourceHarvestPoint: \[(?<node>[^\]]+)\] Harvestable updated \(Harvestable=(?<ready>true|false)'
 $resourcePattern = [regex]'RHP_(?<resource>.+?)_C_\d+$'
+$deedHeartbeatPattern = [regex]'"OtherdeedId":\s*"(?<id>[0-9]{1,6})".*?"MapName":\s*"Otherdeed_P"'
 
 function New-LogState {
     @{
@@ -20,6 +22,7 @@ function New-LogState {
         Remainder = ''
         OnDeed = $false
         Landing = 0
+        DeedId = ''
         Nodes = @{}
     }
 }
@@ -28,6 +31,7 @@ function Read-HarvestLog($state, [string]$path) {
     $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
     if (!$file) {
         $state.OnDeed = $false
+        $state.DeedId = ''
         return
     }
 
@@ -36,6 +40,7 @@ function Read-HarvestLog($state, [string]$path) {
         $state.Offset = 0
         $state.Remainder = ''
         $state.OnDeed = $false
+        $state.DeedId = ''
         $state.Nodes.Clear()
     }
     if ($file.Length -eq $state.Offset) { return }
@@ -46,6 +51,7 @@ function Read-HarvestLog($state, [string]$path) {
         $state.Offset = $file.Length - $limit
         $state.Remainder = ''
         $state.OnDeed = $false
+        $state.DeedId = ''
         $state.Nodes.Clear()
     }
 
@@ -65,16 +71,23 @@ function Read-HarvestLog($state, [string]$path) {
         $line = $lines[$i]
         if ($line.Contains($mapLoaded)) {
             $state.OnDeed = $line.TrimEnd().EndsWith($mapLoaded + $deedMap, [StringComparison]::Ordinal)
+            $state.DeedId = ''
             if ($state.OnDeed) { $state.Landing++ }
             $state.Nodes.Clear()
             continue
         }
         if ($state.OnDeed -and $line.Contains($browseStarted)) {
             $state.OnDeed = $false
+            $state.DeedId = ''
             $state.Nodes.Clear()
             continue
         }
-        if (!$state.OnDeed -or !$line.Contains('LogResourceHarvestPoint:')) { continue }
+        if (!$state.OnDeed) { continue }
+        if ($line.Contains('ANALYTICS EVENT - Heartbeat_player')) {
+            $match = $deedHeartbeatPattern.Match($line)
+            if ($match.Success) { $state.DeedId = $match.Groups['id'].Value }
+        }
+        if (!$line.Contains('LogResourceHarvestPoint:')) { continue }
 
         $hp = $hpPattern.Match($line)
         if ($hp.Success) {
@@ -154,6 +167,54 @@ function Get-AvailableHudResources($bindings, $ready) {
     return $available
 }
 
+function ConvertTo-DeedSectors($document, [string]$deedId) {
+    $plot = @($document.attributes | Where-Object { $_.trait_type -ceq 'Plot' })
+    if ($plot.Count -ne 1 -or [string]$plot[0].value -cne $deedId) {
+        throw 'Deed metadata did not identify the requested plot.'
+    }
+    $names = @{ 'Northern Resource' = 'N'; 'Southern Resource' = 'S'; 'Eastern Resource' = 'E'; 'Western Resource' = 'W' }
+    $mapped = @{}
+    foreach ($trait in $document.attributes) {
+        $type = [string]$trait.trait_type
+        if (!$names.ContainsKey($type) -or $trait.value -isnot [string] -or !$trait.value.Trim()) { continue }
+        $sector = $names[$type]
+        if ($mapped.ContainsKey($sector)) { throw 'Deed metadata contains duplicate sector traits.' }
+        $mapped[$sector] = $trait.value.Trim()
+    }
+    return $mapped
+}
+
+function Update-DeedMetadata([string]$deedId) {
+    if ($metadata.Task -and $metadata.Task.IsCompleted) {
+        try {
+            $payload = $metadata.Task.GetAwaiter().GetResult() | ConvertFrom-Json
+            $metadata.Cache[$metadata.RequestedId] = ConvertTo-DeedSectors $payload $metadata.RequestedId
+        } catch {
+            # A failed lookup leaves the live HUD and manual selection available.
+        } finally {
+            $metadata.Task = $null
+            $metadata.RequestedId = ''
+        }
+    }
+    if (!$deedId -or $metadata.Task -or $metadata.Cache.ContainsKey($deedId)) { return }
+    $now = [DateTime]::UtcNow
+    if ($metadata.RetryAt.ContainsKey($deedId) -and $now -lt $metadata.RetryAt[$deedId]) { return }
+    $metadata.RetryAt[$deedId] = $now.AddSeconds(30)
+    $metadata.RequestedId = $deedId
+    $metadata.Task = $metadata.Client.GetStringAsync("https://api.otherside.xyz/lands/$deedId")
+}
+
+function Add-DeedResources($available, $hudBindings, $deedSectors, $ready) {
+    if (!$deedSectors) { return }
+    $matchedResources = @($hudBindings.Values)
+    foreach ($sector in $deedSectors.Keys) {
+        $resource = $deedSectors[$sector]
+        if (!$hudBindings.ContainsKey($sector) -and $resource -notin $matchedResources -and $ready.ContainsKey($resource)) {
+            $available[$sector] = $resource
+        }
+    }
+}
+
 function Read-ResourceIcons([string]$path, $destination) {
     if (!(Test-Path -LiteralPath $path)) { return }
     try {
@@ -200,6 +261,7 @@ if ($InspectLog) {
     Read-HarvestLog $logState $LogPath
     [pscustomobject]@{
         OnDeed = $logState.OnDeed
+        DeedId = $logState.DeedId
         Harvestable = Count-Harvestable $logState
         ObservedNodes = $logState.Nodes.Count
         ReadyResources = Get-ReadyResources $logState
@@ -216,6 +278,7 @@ if (!$primaryInstance) {
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Net.Http
 Add-Type -ReferencedAssemblies System.Drawing -Path (Join-Path $PSScriptRoot 'compass-reader.cs')
 Add-Type -ReferencedAssemblies System.Drawing -Path (Join-Path $PSScriptRoot 'resource-marker.cs')
 Add-Type -ReferencedAssemblies System.Drawing -Path (Join-Path $PSScriptRoot 'resource-hud.cs')
@@ -225,6 +288,14 @@ $knownIcons = @{}
 Read-ResourceIcons (Join-Path $PSScriptRoot 'resource-icons.json') $knownIcons
 Read-ResourceIcons $learnedIconPath $learnedIcons
 foreach ($resource in $learnedIcons.Keys) { $knownIcons[$resource] = $learnedIcons[$resource] }
+$metadata = @{
+    Client = [Net.Http.HttpClient]::new()
+    Cache = @{}
+    RetryAt = @{}
+    Task = $null
+    RequestedId = ''
+}
+$metadata.Client.Timeout = [TimeSpan]::FromSeconds(6)
 Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -254,64 +325,178 @@ public sealed class DriftCounterWindow : Form
     }
 }
 
-public sealed class DriftCompass : Control
+public sealed class DriftGuideRow
 {
-    private string sector = "";
+    public readonly string Title;
+    public readonly string Detail;
+    public readonly string Direction;
+    public readonly double Bearing;
+    public readonly Image Icon;
+
+    public DriftGuideRow(string title, string detail, string direction, double bearing, Image icon)
+    {
+        Title = title;
+        Detail = detail;
+        Direction = direction;
+        Bearing = bearing;
+        Icon = icon;
+    }
+
+    public static double BearingFor(string sector)
+    {
+        int index = Array.IndexOf(new[] { "N", "E", "S", "W" }, sector);
+        return index < 0 ? Double.NaN : index * 90.0;
+    }
+
+    public bool SameContent(DriftGuideRow other)
+    {
+        return Title == other.Title && Detail == other.Detail && Direction == other.Direction &&
+            Bearing.Equals(other.Bearing) && ReferenceEquals(Icon, other.Icon);
+    }
+}
+
+public sealed class DriftHarvestPanel : Control
+{
+    public const int ReferenceWidth = 460;
+    private const int HeaderHeight = 42;
+    private const int RowHeight = 42;
+    private static readonly Color Surface = Color.FromArgb(25, 22, 48);
+    private static readonly Color Card = Color.FromArgb(37, 32, 65);
+    private static readonly Color Border = Color.FromArgb(83, 72, 122);
+    private static readonly Color Ink = Color.FromArgb(246, 242, 255);
+    private static readonly Color Secondary = Color.FromArgb(193, 181, 230);
+    private static readonly Color Accent = Color.FromArgb(188, 203, 255);
+
+    private static readonly Font CountFont = new Font("Segoe UI", 19, FontStyle.Bold, GraphicsUnit.Pixel);
+    private static readonly Font ResourceFont = new Font("Segoe UI", 14, FontStyle.Bold, GraphicsUnit.Pixel);
+    private static readonly Font CaptionFont = new Font("Segoe UI", 12, FontStyle.Regular, GraphicsUnit.Pixel);
+    private static readonly Font DirectionFont = new Font("Segoe UI", 11, FontStyle.Bold, GraphicsUnit.Pixel);
+
+    private string count = "";
+    private string caption = "";
     private double heading = Double.NaN;
-    private double target = Double.NaN;
-    public string Sector {
-        get { return sector; }
-        set {
-            if (sector == value) return;
-            sector = value;
-            Invalidate();
-        }
-    }
-    public double Heading {
-        get { return heading; }
-        set {
-            if (heading.Equals(value)) return;
-            heading = value;
-            Invalidate();
-        }
-    }
-    public double Target {
-        get { return target; }
-        set {
-            if (target.Equals(value)) return;
-            target = value;
-            Invalidate();
-        }
+    private DriftGuideRow[] rows = new DriftGuideRow[0];
+
+    public DriftHarvestPanel()
+    {
+        DoubleBuffered = true;
+        SetStyle(ControlStyles.ResizeRedraw, true);
+        BackColor = Surface;
     }
 
-    public DriftCompass() { DoubleBuffered = true; }
+    public int LayoutHeight {
+        get { return HeaderHeight + (rows.Length == 0 ? 0 : ((rows.Length + 1) / 2) * RowHeight + 6); }
+    }
 
-    protected override void OnPaint(PaintEventArgs args) {
+    public void SetContent(string newCount, string newCaption, DriftGuideRow[] newRows, double newHeading)
+    {
+        bool changed = count != newCount || caption != newCaption || !heading.Equals(newHeading) ||
+            rows.Length != newRows.Length;
+        if (!changed) {
+            for (int i = 0; i < rows.Length; i++) {
+                if (!rows[i].SameContent(newRows[i])) { changed = true; break; }
+            }
+        }
+        if (!changed) return;
+        count = newCount;
+        caption = newCaption;
+        rows = newRows;
+        heading = newHeading;
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs args)
+    {
         base.OnPaint(args);
         Graphics graphics = args.Graphics;
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        float x = Width / 2f;
-        float y = Height / 2f;
-        int index = Array.IndexOf(new[] { "N", "E", "S", "W" }, Sector);
-        bool relative = !Double.IsNaN(Heading);
-        double bearing = Double.IsNaN(Target) && index >= 0 ? index * 90 : Target;
-        float angle = (float)(bearing - (relative ? Heading : 0));
-        using (Pen rim = new Pen(Color.FromArgb(94, 120, 104)))
-        using (SolidBrush accent = new SolidBrush(Color.FromArgb(224, 244, 172)))
-        using (SolidBrush dim = new SolidBrush(Color.FromArgb(195, 213, 199)))
-        using (Font labelFont = new Font("Segoe UI", 6, FontStyle.Bold))
-        {
-            graphics.DrawEllipse(rim, x - 13, y - 13, 26, 26);
-            if (!relative) graphics.DrawString("N", labelFont, dim, x - 4, y - 24);
-            if (Double.IsNaN(bearing)) return;
+        graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        graphics.ScaleTransform(Width / (float)ReferenceWidth, Height / (float)LayoutHeight);
+
+        using (GraphicsPath outline = RoundRect(new RectangleF(.5f, .5f, ReferenceWidth - 1, LayoutHeight - 1), 10))
+        using (Pen border = new Pen(Border)) {
+            graphics.DrawPath(border, outline);
+        }
+        using (SolidBrush accent = new SolidBrush(Accent)) {
+            graphics.FillRectangle(accent, 12, 12, 3, 18);
+        }
+        DrawText(graphics, count, CountFont, Ink, new RectangleF(24, 0, 194, HeaderHeight));
+        DrawText(graphics, caption, CaptionFont, Secondary, new RectangleF(218, 1, 228, HeaderHeight), StringAlignment.Far);
+
+        int columns = rows.Length > 1 ? 2 : 1;
+        float rowWidth = columns == 1 ? 436f : 214f;
+        for (int i = 0; i < rows.Length; i++) {
+            float x = 12 + (i % columns) * (rowWidth + 8);
+            float y = HeaderHeight + (i / columns) * RowHeight;
+            DrawRow(graphics, rows[i], new RectangleF(x, y, rowWidth, 36));
+        }
+    }
+
+    private void DrawRow(Graphics graphics, DriftGuideRow row, RectangleF bounds)
+    {
+        using (GraphicsPath shape = RoundRect(bounds, 6))
+        using (SolidBrush fill = new SolidBrush(Card)) graphics.FillPath(fill, shape);
+
+        float cursor = bounds.Left + 8;
+        if (!Double.IsNaN(heading) && !Double.IsNaN(row.Bearing)) {
+            DrawArrow(graphics, cursor + 12, bounds.Top + 18, (float)(row.Bearing - heading));
+            cursor += 30;
+        }
+        if (row.Icon != null) {
+            graphics.DrawImage(row.Icon, new RectangleF(cursor, bounds.Top + 3, 28, 30));
+            cursor += 34;
+        }
+
+        float right = bounds.Right - 8;
+        if (!String.IsNullOrEmpty(row.Direction)) {
+            RectangleF pill = new RectangleF(right - 49, bounds.Top + 8, 49, 20);
+            using (GraphicsPath shape = RoundRect(pill, 5))
+            using (SolidBrush fill = new SolidBrush(Surface)) graphics.FillPath(fill, shape);
+            DrawText(graphics, row.Direction, DirectionFont, Accent, pill, StringAlignment.Center);
+            right = pill.Left - 7;
+        }
+        float textWidth = Math.Max(1, right - cursor);
+        if (String.IsNullOrEmpty(row.Detail)) {
+            DrawText(graphics, row.Title, ResourceFont, Ink, new RectangleF(cursor, bounds.Top, textWidth, bounds.Height));
+        } else {
+            DrawText(graphics, row.Title, ResourceFont, Ink, new RectangleF(cursor, bounds.Top + 2, textWidth, 17));
+            DrawText(graphics, row.Detail, CaptionFont, Secondary, new RectangleF(cursor, bounds.Top + 19, textWidth, 15));
+        }
+    }
+
+    private static void DrawArrow(Graphics graphics, float x, float y, float angle)
+    {
+        using (Pen rim = new Pen(Border))
+        using (SolidBrush fill = new SolidBrush(Accent)) {
+            graphics.DrawEllipse(rim, x - 11, y - 11, 22, 22);
             GraphicsState state = graphics.Save();
             graphics.TranslateTransform(x, y);
             graphics.RotateTransform(angle);
-            graphics.FillPolygon(accent, new[] {
-                new PointF(0, -10), new PointF(6, 3), new PointF(0, 0), new PointF(-6, 3)
+            graphics.FillPolygon(fill, new[] {
+                new PointF(0, -8), new PointF(5, 4), new PointF(0, 1), new PointF(-5, 4)
             });
             graphics.Restore(state);
         }
+    }
+
+    private static void DrawText(Graphics graphics, string text, Font font, Color color, RectangleF bounds,
+                                 StringAlignment alignment = StringAlignment.Near)
+    {
+        using (StringFormat format = new StringFormat { Alignment = alignment, LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+        using (SolidBrush brush = new SolidBrush(color)) graphics.DrawString(text, font, brush, bounds, format);
+    }
+
+    public static GraphicsPath RoundRect(RectangleF rectangle, float radius)
+    {
+        float diameter = radius * 2;
+        GraphicsPath path = new GraphicsPath();
+        path.AddArc(rectangle.Left, rectangle.Top, diameter, diameter, 180, 90);
+        path.AddArc(rectangle.Right - diameter, rectangle.Top, diameter, diameter, 270, 90);
+        path.AddArc(rectangle.Right - diameter, rectangle.Bottom - diameter, diameter, diameter, 0, 90);
+        path.AddArc(rectangle.Left, rectangle.Bottom - diameter, diameter, diameter, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 }
 
@@ -345,42 +530,11 @@ $overlay.FormBorderStyle = 'None'
 $overlay.StartPosition = 'Manual'
 $overlay.ShowInTaskbar = $false
 $overlay.TopMost = $true
-$overlay.Opacity = 0.94
-$overlay.BackColor = [Drawing.Color]::FromArgb(16, 29, 24)
-$overlay.Size = [Drawing.Size]::new(218, 58)
-
-$countLabel = [Windows.Forms.Label]::new()
-$countLabel.Font = [Drawing.Font]::new('Segoe UI Semibold', 13)
-$countLabel.ForeColor = [Drawing.Color]::FromArgb(224, 244, 172)
-$countLabel.SetBounds(11, 5, 196, 25)
-$overlay.Controls.Add($countLabel)
-
-$caption = [Windows.Forms.Label]::new()
-$caption.Font = [Drawing.Font]::new('Segoe UI', 8.5)
-$caption.ForeColor = [Drawing.Color]::FromArgb(195, 213, 199)
-$caption.SetBounds(12, 31, 193, 20)
-$overlay.Controls.Add($caption)
-
-$compass = [DriftCompass]::new()
-$compass.BackColor = $overlay.BackColor
-$compass.SetBounds(10, 61, 47, 47)
-$compass.Visible = $false
-$overlay.Controls.Add($compass)
-
-$directionLabel = [Windows.Forms.Label]::new()
-$directionLabel.Font = [Drawing.Font]::new('Segoe UI Semibold', 9.5)
-$directionLabel.ForeColor = $countLabel.ForeColor
-$directionLabel.SetBounds(63, 64, 151, 19)
-$directionLabel.AutoEllipsis = $true
-$directionLabel.Visible = $false
-$overlay.Controls.Add($directionLabel)
-
-$directionHint = [Windows.Forms.Label]::new()
-$directionHint.Font = $caption.Font
-$directionHint.ForeColor = $caption.ForeColor
-$directionHint.SetBounds(64, 85, 149, 18)
-$directionHint.Visible = $false
-$overlay.Controls.Add($directionHint)
+$overlay.Opacity = 0.96
+$panel = [DriftHarvestPanel]::new()
+$panel.Dock = 'Fill'
+$overlay.BackColor = $panel.BackColor
+$overlay.Controls.Add($panel)
 
 $markerWindow = [DriftCounterWindow]::new()
 $markerWindow.FormBorderStyle = 'None'
@@ -396,35 +550,16 @@ $brackets.Dock = 'Fill'
 $markerWindow.Controls.Add($brackets)
 
 $sectors = [ordered]@{ N = 'North'; S = 'South'; E = 'East'; W = 'West' }
-$hudRows = [ordered]@{}
-foreach ($sector in $sectors.Keys) {
-    $arrow = [DriftCompass]::new()
-    $arrow.BackColor = $overlay.BackColor
-    $arrow.Sector = $sector
-    $arrow.Size = [Drawing.Size]::new(47, 43)
-    $icon = [Windows.Forms.PictureBox]::new()
-    $icon.SizeMode = 'CenterImage'
-    $icon.Size = [Drawing.Size]::new(40, 43)
-    $label = [Windows.Forms.Label]::new()
-    $label.Font = $directionLabel.Font
-    $label.ForeColor = $directionLabel.ForeColor
-    $label.Size = [Drawing.Size]::new(118, 21)
-    $label.AutoEllipsis = $true
-    $overlay.Controls.AddRange(@($arrow, $icon, $label))
-    $hudRows[$sector] = @{ Arrow = $arrow; Icon = $icon; Label = $label }
-}
+$hudIcons = @{}
 
 function Set-HudSectors([string]$occupied, $frame) {
     $guide.HudSignatures.Clear()
-    foreach ($sector in $hudRows.Keys) {
-        $icon = $hudRows[$sector].Icon
-        if ($icon.Image) { $icon.Image.Dispose() }
-        if ($occupied.Contains($sector)) {
-            $icon.Image = $frame.CopyIcon($sector)
-            $guide.HudSignatures[$sector] = $frame.ReadSignature($sector)
-        } else {
-            $icon.Image = $null
-        }
+    foreach ($image in $hudIcons.Values) { $image.Dispose() }
+    $hudIcons.Clear()
+    foreach ($sector in $sectors.Keys) {
+        if (!$occupied.Contains($sector)) { continue }
+        $hudIcons[$sector] = $frame.CopyIcon($sector)
+        $guide.HudSignatures[$sector] = $frame.ReadSignature($sector)
     }
     $guide.HudSectors = $occupied
 }
@@ -475,6 +610,9 @@ $autoItem = $menu.Items.Add('Show all harvestable HUD sectors')
 $autoItem.Add_Click({ $guide.Resource = ''; $guide.Sector = ''; $guide.AutoHud = $true })
 $clearItem = $menu.Items.Add('Clear sector arrows for this deed')
 $clearItem.Add_Click({ $guide.Resource = ''; $guide.Sector = ''; $guide.AutoHud = $false })
+$useMetadata = [Windows.Forms.ToolStripMenuItem]$menu.Items.Add('Find missing sectors from deed metadata')
+$useMetadata.CheckOnClick = $true
+$useMetadata.Checked = !$HudOnly
 $showMarkers = [Windows.Forms.ToolStripMenuItem]$menu.Items.Add('Highlight visible resource markers')
 $showMarkers.CheckOnClick = $true
 $showMarkers.Checked = $true
@@ -539,7 +677,11 @@ $timer.Add_Tick({
         }
         $rect = New-Object 'DriftCounterWindow+Rect'
         $validBounds = [DriftCounterWindow]::GetClientRect($window, [ref]$rect) -and $rect.Right -ge 640 -and $rect.Bottom -ge 480
-        $overlay.Location = [Drawing.Point]::new($origin.X + 24, $origin.Y + 24)
+        if ($rect.Right -le 0 -or $rect.Bottom -le 0) {
+            $markerWindow.Hide()
+            $overlay.Hide()
+            return
+        }
         $harvestable = Count-Harvestable $logState
         $now = [DateTime]::UtcNow
         $sectorSelected = $guide.Resource -ne '' -and $guide.Ready.ContainsKey($guide.Resource)
@@ -568,11 +710,11 @@ $timer.Add_Tick({
         }
         $guide.LastReady = $readyState
         if ($logState.Nodes.Count) {
-            $countLabel.Text = "$harvestable harvestable"
-            $caption.Text = "$($logState.Nodes.Count) nodes observed"
+            $countText = "$harvestable harvestable"
+            $captionText = "$($logState.Nodes.Count) nodes observed"
         } else {
-            $countLabel.Text = 'Reading nodes...'
-            $caption.Text = 'Waiting for the game log'
+            $countText = 'Reading nodes...'
+            $captionText = 'Waiting for the game log'
         }
         if ($validBounds -and $showMarkers.Checked -and $harvestable -gt 0) {
             $area = [Drawing.Rectangle]::new($origin.X, $origin.Y, $rect.Right, $rect.Bottom)
@@ -590,21 +732,37 @@ $timer.Add_Tick({
                     $markerWindow.Hide()
                 }
             }
-            if ($markerWindow.Visible) { $caption.Text = 'Visible resource marker' }
+            if ($markerWindow.Visible) { $captionText = 'Visible resource marker' }
         } else {
             $guide.Marker = [Drawing.Point]::Empty
             $markerWindow.Hide()
         }
-        $hudAvailable = @{}
-        if ($guide.AutoHud -and !$sectorSelected -and $harvestable -gt 0 -and $guide.HudSignatures.Count) {
+        $available = @{}
+        $hudBindings = @{}
+        if ($guide.AutoHud -and !$sectorSelected -and $harvestable -gt 0) {
             $observedResources = @($logState.Nodes.Values | ForEach-Object { $_.Resource } | Where-Object { $_ } | Sort-Object -Unique)
-            $bindings = Resolve-HudResources $guide.HudSignatures $knownIcons $observedResources
-            $hudAvailable = Get-AvailableHudResources $bindings $guide.Ready
-            if (!$hudAvailable.Count -and $bindings.Count -lt $guide.HudSignatures.Count -and !$markerWindow.Visible) {
-                $caption.Text = 'Set a resource sector in the tray'
+            $hudBindings = Resolve-HudResources $guide.HudSignatures $knownIcons $observedResources
+            $available = Get-AvailableHudResources $hudBindings $guide.Ready
+            $unmapped = @($guide.Ready.Keys | Where-Object { $_ -notin $available.Values })
+            if ($unmapped.Count -and $useMetadata.Checked) {
+                Update-DeedMetadata $logState.DeedId
+                if ($logState.DeedId -and $metadata.Cache.ContainsKey($logState.DeedId)) {
+                    Add-DeedResources $available $hudBindings $metadata.Cache[$logState.DeedId] $guide.Ready
+                }
+            }
+            if (!$available.Count -and !$markerWindow.Visible) {
+                $captionText = if (!$useMetadata.Checked) {
+                    'Set a resource sector in the tray'
+                } elseif (!$logState.DeedId) {
+                    'Waiting for the deed ID'
+                } elseif ($metadata.Task -and $metadata.RequestedId -eq $logState.DeedId) {
+                    'Looking up deed sectors'
+                } else {
+                    'Set a resource sector in the tray'
+                }
             }
         }
-        $hudSelected = $hudAvailable.Count -gt 0
+        $hudSelected = $available.Count -gt 0
         $remembered = ($now - $guide.LastSeenAt).TotalSeconds -le 8
         $heading = [double]::NaN
         if ($validBounds -and ($sectorSelected -or $hudSelected -or $markerWindow.Visible -or $remembered)) {
@@ -628,49 +786,46 @@ $timer.Add_Tick({
         }
         $showLastSeen = !$markerWindow.Visible -and $remembered -and $headingReady
         $showSector = !$markerWindow.Visible -and !$showLastSeen -and $sectorSelected
-        $showDirection = $showLastSeen -or $showSector
-        $showHud = !$markerWindow.Visible -and !$showDirection -and $hudSelected
-        $compass.Visible = $showDirection -and $headingReady
-        $directionLabel.Visible = $showDirection
-        $directionHint.Visible = $showDirection
-        $labelX = if ($headingReady) { 63 } else { 12 }
-        $directionLabel.Left = $labelX
-        $directionHint.Left = $labelX
+        $rows = [Collections.Generic.List[DriftGuideRow]]::new()
         if ($showLastSeen) {
-            $compass.Sector = ''
-            $compass.Target = $guide.LastSeenBearing
-            $compass.Heading = $heading
-            $directionLabel.Text = 'Last seen marker'
-            $directionHint.Text = 'Heading from last sighting'
+            $rows.Add([DriftGuideRow]::new('Last seen marker', 'Heading from last sighting', '',
+                $guide.LastSeenBearing, $null))
         } elseif ($showSector) {
-            $compass.Sector = $guide.Sector
-            $compass.Target = [double]::NaN
-            $directionLabel.Text = "$($guide.Resource) - $($sectors[$guide.Sector])"
-            if ($headingReady) {
-                $compass.Heading = $heading
-                $directionHint.Text = 'Camera-relative sector'
-            } else {
-                $compass.Heading = [double]::NaN
-                $directionHint.Text = "Heading unclear - center $($guide.Sector)"
+            $rows.Add([DriftGuideRow]::new($guide.Resource, '', $sectors[$guide.Sector],
+                [DriftGuideRow]::BearingFor($guide.Sector), $null))
+        } elseif (!$markerWindow.Visible -and $hudSelected) {
+            foreach ($sector in $sectors.Keys) {
+                if (!$available.ContainsKey($sector)) { continue }
+                $icon = if ($hudBindings.ContainsKey($sector)) { $hudIcons[$sector] } else { $null }
+                $rows.Add([DriftGuideRow]::new($available[$sector], '', $sectors[$sector],
+                    [DriftGuideRow]::BearingFor($sector), $icon))
             }
         }
-        $rowTop = 58
-        foreach ($sector in $hudRows.Keys) {
-            $row = $hudRows[$sector]
-            $visible = $showHud -and $hudAvailable.ContainsKey($sector)
-            $row.Arrow.Visible = $visible -and $headingReady
-            $row.Icon.Visible = $visible
-            $row.Label.Visible = $visible
-            if (!$visible) { continue }
-            $row.Arrow.Heading = $heading
-            $row.Arrow.Location = [Drawing.Point]::new(10, $rowTop)
-            $iconX = if ($headingReady) { 53 } else { 12 }
-            $row.Icon.Location = [Drawing.Point]::new($iconX, $rowTop)
-            $row.Label.Location = [Drawing.Point]::new(($iconX + 49), ($rowTop + 12))
-            $row.Label.Text = "$($hudAvailable[$sector]) - $($sectors[$sector])"
-            $rowTop += 43
+        $displayHeading = if ($headingReady) { $heading } else { [double]::NaN }
+        $panel.SetContent($countText, $captionText, $rows.ToArray(), $displayHeading)
+
+        $card = [DriftResourceHud]::DeedCardBounds([Drawing.Size]::new($rect.Right, $rect.Bottom))
+        $scale = $card.Width / [double][DriftHarvestPanel]::ReferenceWidth
+        $height = [Math]::Max(1, [int][Math]::Round($panel.LayoutHeight * $scale))
+        $gap = [int][Math]::Round(10 * $scale)
+        $bounds = [Drawing.Rectangle]::new($origin.X + $card.X, $origin.Y + $card.Y - $gap - $height,
+            [Math]::Max(1, $card.Width), $height)
+        if ($overlay.Bounds -ne $bounds) {
+            $resized = $overlay.Size -ne $bounds.Size
+            $overlay.Bounds = $bounds
+            if ($resized -or !$overlay.Region) {
+                $radius = [single][Math]::Max(1, 10 * $scale)
+                $outline = [DriftHarvestPanel]::RoundRect(
+                    [Drawing.RectangleF]::new(0, 0, $bounds.Width, $bounds.Height), $radius)
+                try {
+                    $oldRegion = $overlay.Region
+                    $overlay.Region = [Drawing.Region]::new($outline)
+                    if ($oldRegion) { $oldRegion.Dispose() }
+                } finally {
+                    $outline.Dispose()
+                }
+            }
         }
-        $overlay.Height = if ($showDirection) { 111 } else { $rowTop }
         if (!$overlay.Visible) { $overlay.Show() }
     } catch {
         $markerWindow.Hide()
@@ -689,6 +844,7 @@ try {
     $markerWindow.Dispose()
     $overlay.Dispose()
     $app.Dispose()
+    $metadata.Client.Dispose()
     $instance.ReleaseMutex()
     $instance.Dispose()
 }

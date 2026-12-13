@@ -121,15 +121,74 @@ public static class DriftCompassReader
                 anchor = mark;
                 anchorScore = score;
             }
-            if (anchor == null) return Double.NaN;
+            if (anchor == null) return ReadContrastHeading(pixels);
             foreach (Mark other in marks) {
                 if (other.Direction == anchor.Direction || other.Score < anchor.Score - .10) continue;
                 double separation = Math.Abs(other.X - anchor.X);
-                if (separation < 16) return Double.NaN;
-                if (separation < 250 && HasTickGrid(pixels, other.X)) return Double.NaN;
+                if (separation < 16) return ReadContrastHeading(pixels);
+                if (separation < 250 && HasTickGrid(pixels, other.X)) return ReadContrastHeading(pixels);
             }
             return (anchor.Direction * 45 + (BandWidth / 2.0 - anchor.X) * 45 / 320 + 360) % 360;
         }
+    }
+
+    private static double ReadContrastHeading(byte[] pixels)
+    {
+        int[] brightness = new int[BandWidth * BandHeight];
+        for (int i = 0; i < brightness.Length; i++) {
+            int at = i * 4;
+            brightness[i] = Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2]));
+        }
+
+        // Against a bright sky, the letters can blend into the scene by color.
+        // Match their local contrast and require the entire intervening tick grid.
+        List<Mark> marks = new List<Mark>();
+        foreach (int cutoff in new[] { 9, 15 }) {
+            byte[] mask = new byte[brightness.Length];
+            for (int y = 3; y < 33; y++) {
+                for (int x = 3; x < BandWidth - 3; x++) {
+                    int at = y * BandWidth + x;
+                    int horizontal = brightness[at - 3] + brightness[at + 3];
+                    int vertical = brightness[at - 3 * BandWidth] + brightness[at + 3 * BandWidth];
+                    if (2 * brightness[at] - Math.Min(horizontal, vertical) >= 2 * cutoff) mask[at] = 1;
+                }
+            }
+            FindMarks(mask, marks);
+        }
+
+        double best = 0;
+        double heading = Double.NaN;
+        foreach (Mark left in marks) {
+            foreach (Mark right in marks) {
+                double spacing = right.X - left.X;
+                if (spacing < 310 || spacing > 332 || Math.Abs(left.Y - right.Y) > 4 ||
+                    (left.Direction + 1) % 8 != right.Direction) continue;
+                if (!HasContrastTick(brightness, left.X) || !HasContrastTick(brightness, right.X) ||
+                    !HasContrastTick(brightness, left.X + spacing / 3) ||
+                    !HasContrastTick(brightness, right.X - spacing / 3)) continue;
+                double score = left.Score + right.Score;
+                if (score <= best) continue;
+                best = score;
+                heading = (left.Direction * 45 + (BandWidth / 2.0 - left.X) * 45 / spacing + 360) % 360;
+            }
+        }
+        return best >= 1.57 ? heading : Double.NaN;
+    }
+
+    private static bool HasContrastTick(int[] brightness, double center)
+    {
+        int tickX = (int)Math.Round(center);
+        if (tickX < 10 || tickX >= BandWidth - 10) return false;
+        for (int x = tickX - 5; x <= tickX + 5; x++) {
+            int run = 0;
+            for (int y = 29; y <= 38; y++) {
+                int at = y * BandWidth + x;
+                int background = Math.Max(brightness[at - 4], brightness[at + 4]);
+                run = brightness[at] - background >= 9 ? run + 1 : 0;
+                if (run >= 3) return true;
+            }
+        }
+        return false;
     }
 
     private static bool HasTickGrid(byte[] pixels, double labelX)
@@ -227,6 +286,13 @@ public static class DriftCompassReader
         AddTemplate(result, 3, new[] { "#########..#########", "##.........##.......", "#..........##.......",
             "##.........##.......", "#########...########", ".......##..#........", ".......##..#........",
             ".......##..##....###", "#########..#########" });
+        AddTemplate(result, 4, new[] { "###########", "###########", "##.........", "##.........",
+            "######.....", "###########", "......#####", ".........##", ".........##",
+            "###########", "###########" });
+        AddTemplate(result, 5, new[] { ".########............##.", "##.........##........##.",
+            "##.........##........##.", ".##........#....##...##.", "..###.#.......#####..#..",
+            "......###......#..#..#..", ".......###.##.##..##..#.", ".......##...###...#####.",
+            "#########..#####..####.." });
         AddTemplate(result, 6, new[] { "##...........#", "##...........#", "##...........#", "##...........#",
             "##...#####...#", "##..######...#", "##..##...#...#", "##..##...#...#", "##..##...#...#",
             "######...#####", ".#####...#####" });

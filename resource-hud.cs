@@ -36,10 +36,21 @@ public sealed class DriftResourceHud : IDisposable
 
     private static Rectangle CardBounds(Size viewport)
     {
+        return HudBounds(viewport, 725, 210, CardWidth, CardHeight);
+    }
+
+    public static Rectangle DeedCardBounds(Size viewport)
+    {
+        // The resource scan includes a margin around the visible deed card.
+        return HudBounds(viewport, 714, 204, 460, 95);
+    }
+
+    private static Rectangle HudBounds(Size viewport, int fromRight, int fromBottom, int width, int height)
+    {
         double scale = Math.Min(viewport.Height / 1080.0, viewport.Width / 1920.0);
-        return new Rectangle(viewport.Width - (int)Math.Round(725 * scale),
-                             viewport.Height - (int)Math.Round(210 * scale),
-                             (int)Math.Round(CardWidth * scale), (int)Math.Round(CardHeight * scale));
+        return new Rectangle(viewport.Width - (int)Math.Round(fromRight * scale),
+                             viewport.Height - (int)Math.Round(fromBottom * scale),
+                             (int)Math.Round(width * scale), (int)Math.Round(height * scale));
     }
 
     private static DriftResourceHud ReadCrop(Bitmap image, Rectangle bounds)
