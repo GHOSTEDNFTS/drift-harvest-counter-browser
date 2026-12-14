@@ -4,7 +4,7 @@ This Windows overlay shows harvestable nodes observed by the Otherside client an
 
 1. Download [Drift-Harvest-Counter-Windows.zip](https://github.com/drdogeDOTeth/drift-harvest-counter/releases/latest/download/Drift-Harvest-Counter-Windows.zip). Extract the ZIP to a normal folder and keep its files together.
 2. Double-click **Start Harvest Counter.cmd**. Look for **Drift Harvest Counter** in the notification area, including under hidden icons.
-3. Focus Otherside and land on a deed. The overlay sits directly above the game's deed card at the lower right. Automatic arrows appear as the client reports harvestable nodes for a recognized resource. If the game omits a sector, the overlay can look it up after the game log reports the current deed ID.
+3. Focus Otherside and land on a deed. The overlay sits directly above the game's deed card at the lower right. It hides in Orbit and on loading screens, then refreshes when you land again. Automatic arrows appear as the client reports harvestable nodes for a recognized resource. If the game omits a sector, the overlay can look it up after the game log reports the current deed ID.
 
 The overlay tracks each resource separately. Its arrow disappears on the next update after the log marks that resource’s last observed node unavailable. If the game initializes more nodes later, the arrow can return. HUD recognition has been checked at 1920 × 1080 in Windowed Fullscreen.
 

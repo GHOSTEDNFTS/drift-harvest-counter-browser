@@ -13,7 +13,18 @@ $browseStarted = 'UEngine::Browse Started Browse:'
 $hpPattern = [regex]'LogResourceHarvestPoint: \[(?<node>[^\]]+)\] HP Update \(current = (?<hp>-?\d+), harvestable = (?<ready>true|false)\)'
 $readyPattern = [regex]'LogResourceHarvestPoint: \[(?<node>[^\]]+)\] Harvestable updated \(Harvestable=(?<ready>true|false)'
 $resourcePattern = [regex]'RHP_(?<resource>.+?)_C_\d+$'
+$resourceAliases = @{
+    NetherRoot = 'Nether'
+    'OblivionStone Simple' = 'Oblivion'
+    PsychosilkRoot = 'Psychosilk'
+}
 $deedHeartbeatPattern = [regex]'"OtherdeedId":\s*"(?<id>[0-9]{1,6})".*?"MapName":\s*"Otherdeed_P"'
+
+function Get-ResourceName([string]$name) {
+    $name = $name.Replace('_', ' ')
+    if ($resourceAliases.ContainsKey($name)) { return $resourceAliases[$name] }
+    return $name
+}
 
 function New-LogState {
     @{
@@ -95,7 +106,7 @@ function Read-HarvestLog($state, [string]$path) {
             if ([int]$hp.Groups['hp'].Value -lt 0) {
                 $state.Nodes.Remove($node)
             } else {
-                $resource = $resourcePattern.Match($node).Groups['resource'].Value.Replace('_', ' ')
+                $resource = Get-ResourceName $resourcePattern.Match($node).Groups['resource'].Value
                 $state.Nodes[$node] = @{
                     Ready = $hp.Groups['ready'].Value -eq 'true'
                     Resource = $resource
@@ -179,7 +190,7 @@ function ConvertTo-DeedSectors($document, [string]$deedId) {
         if (!$names.ContainsKey($type) -or $trait.value -isnot [string] -or !$trait.value.Trim()) { continue }
         $sector = $names[$type]
         if ($mapped.ContainsKey($sector)) { throw 'Deed metadata contains duplicate sector traits.' }
-        $mapped[$sector] = $trait.value.Trim()
+        $mapped[$sector] = Get-ResourceName $trait.value.Trim()
     }
     return $mapped
 }
@@ -221,7 +232,7 @@ function Read-ResourceIcons([string]$path, $destination) {
         $document = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
         foreach ($entry in $document.PSObject.Properties) {
             if ($entry.Value -is [string] -and $entry.Value -match '^[A-Za-z0-9+/]{576}$') {
-                $destination[$entry.Name] = $entry.Value
+                $destination[(Get-ResourceName $entry.Name)] = $entry.Value
             }
         }
     } catch {
@@ -577,10 +588,10 @@ $guide = @{
     LastSeenBearing = [double]::NaN
     LastReady = ''
     AutoHud = $true
+    DeedHudVisible = $false
     HudSectors = ''
     HudSignatures = @{}
     HudPending = $null
-    HudScanAt = [DateTime]::MinValue
 }
 $app = [Windows.Forms.ApplicationContext]::new()
 $menu = [Windows.Forms.ContextMenuStrip]::new()
@@ -596,7 +607,7 @@ $menu.Add_Opening({
             $choice.Tag = @{ Resource = $resource; Sector = $sector; Landing = $guide.Landing }
             $choice.Add_Click({
                 param($sender, $eventArgs)
-                if ($sender.Tag.Landing -ne $logState.Landing -or !$logState.OnDeed) { return }
+                if ($sender.Tag.Landing -ne $logState.Landing -or !$logState.OnDeed -or !$guide.DeedHudVisible) { return }
                 $guide.Resource = $sender.Tag.Resource
                 $guide.Sector = $sender.Tag.Sector
                 $guide.AutoHud = $true
@@ -604,7 +615,7 @@ $menu.Add_Opening({
             })
         }
     }
-    $targetMenu.Enabled = $logState.OnDeed -and $targetMenu.DropDownItems.Count -gt 0
+    $targetMenu.Enabled = $logState.OnDeed -and $guide.DeedHudVisible -and $targetMenu.DropDownItems.Count -gt 0
 })
 $autoItem = $menu.Items.Add('Show all harvestable HUD sectors')
 $autoItem.Add_Click({ $guide.Resource = ''; $guide.Sector = ''; $guide.AutoHud = $true })
@@ -652,8 +663,8 @@ $timer.Add_Tick({
             $guide.LastSeenAt = [DateTime]::MinValue
             $guide.LastReady = ''
             $guide.AutoHud = $true
+            $guide.DeedHudVisible = $false
             $guide.HudPending = $null
-            $guide.HudScanAt = [DateTime]::UtcNow
             Set-HudSectors '' $null
             $markerWindow.Hide()
         }
@@ -665,7 +676,7 @@ $timer.Add_Tick({
             return
         }
         if ($guide.PendingPreset -and $logState.Nodes.Count) {
-            $guide.Resource = $GuideResource
+            $guide.Resource = Get-ResourceName $GuideResource
             $guide.Sector = $GuideSector
             $guide.PendingPreset = $false
         }
@@ -682,28 +693,38 @@ $timer.Add_Tick({
             $overlay.Hide()
             return
         }
+        # Orbit can cover the live deed without unloading its map. The card is
+        # the second signal that the player is actually looking at the deed.
+        $area = [Drawing.Rectangle]::new($origin.X, $origin.Y, $rect.Right, $rect.Bottom)
+        $hudFrame = $null
+        if ($validBounds) {
+            try { $hudFrame = [DriftResourceHud]::ReadScreen($area) } catch {}
+        }
+        if (!$hudFrame) {
+            $guide.DeedHudVisible = $false
+            $guide.HudPending = $null
+            $guide.Heading = [double]::NaN
+            $guide.Marker = [Drawing.Point]::Empty
+            $guide.LastSeenAt = [DateTime]::MinValue
+            if ($guide.HudSectors) { Set-HudSectors '' $null }
+            $markerWindow.Hide()
+            $overlay.Hide()
+            return
+        }
+        $guide.DeedHudVisible = $true
+        try {
+            $occupied = $hudFrame.OccupiedSectors
+            if ($occupied -ceq $guide.HudPending -and $occupied -cne $guide.HudSectors) {
+                Set-HudSectors $occupied $hudFrame
+            }
+            $guide.HudPending = $occupied
+        } finally {
+            $hudFrame.Dispose()
+        }
+
         $harvestable = Count-Harvestable $logState
         $now = [DateTime]::UtcNow
         $sectorSelected = $guide.Resource -ne '' -and $guide.Ready.ContainsKey($guide.Resource)
-        if ($validBounds -and $guide.AutoHud -and ($now - $guide.HudScanAt).TotalMilliseconds -ge 500) {
-            $guide.HudScanAt = $now
-            $hudFrame = $null
-            try {
-                try {
-                    $area = [Drawing.Rectangle]::new($origin.X, $origin.Y, $rect.Right, $rect.Bottom)
-                    $hudFrame = [DriftResourceHud]::ReadScreen($area)
-                } catch {
-                    # A hidden HUD or unavailable screen capture yields no automatic sectors.
-                }
-                $occupied = if ($hudFrame) { $hudFrame.OccupiedSectors } else { '' }
-                if ($occupied -ceq $guide.HudPending -and $occupied -cne $guide.HudSectors) {
-                    Set-HudSectors $occupied $hudFrame
-                }
-                $guide.HudPending = $occupied
-            } finally {
-                if ($hudFrame) { $hudFrame.Dispose() }
-            }
-        }
         $readyState = ($guide.Ready.Keys | Sort-Object | ForEach-Object { "$_=$($guide.Ready[$_])" }) -join '|'
         if ($readyState -cne $guide.LastReady -or !$showMarkers.Checked) {
             $guide.LastSeenAt = [DateTime]::MinValue
@@ -716,8 +737,7 @@ $timer.Add_Tick({
             $countText = 'Reading nodes...'
             $captionText = 'Waiting for the game log'
         }
-        if ($validBounds -and $showMarkers.Checked -and $harvestable -gt 0) {
-            $area = [Drawing.Rectangle]::new($origin.X, $origin.Y, $rect.Right, $rect.Bottom)
+        if ($showMarkers.Checked -and $harvestable -gt 0) {
             if (($now - $guide.ScanAt).TotalMilliseconds -ge 260) {
                 $guide.ScanAt = $now
                 $marker = [Drawing.Point]::Empty
@@ -765,9 +785,8 @@ $timer.Add_Tick({
         $hudSelected = $available.Count -gt 0
         $remembered = ($now - $guide.LastSeenAt).TotalSeconds -le 8
         $heading = [double]::NaN
-        if ($validBounds -and ($sectorSelected -or $hudSelected -or $markerWindow.Visible -or $remembered)) {
+        if ($sectorSelected -or $hudSelected -or $markerWindow.Visible -or $remembered) {
             try {
-                $area = [Drawing.Rectangle]::new($origin.X, $origin.Y, $rect.Right, $rect.Bottom)
                 $heading = [DriftCompassReader]::ReadScreen($area)
             } catch {
                 # An unavailable compass leaves the fixed cardinal sector as the fallback.
