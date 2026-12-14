@@ -13,7 +13,11 @@ $browseStarted = 'UEngine::Browse Started Browse:'
 $hpPattern = [regex]'LogResourceHarvestPoint: \[(?<node>[^\]]+)\] HP Update \(current = (?<hp>-?\d+), harvestable = (?<ready>true|false)\)'
 $readyPattern = [regex]'LogResourceHarvestPoint: \[(?<node>[^\]]+)\] Harvestable updated \(Harvestable=(?<ready>true|false)'
 $resourcePattern = [regex]'RHP_(?<resource>.+?)_C_\d+$'
+# Actor class names can differ from the resource names on the deed card and in metadata.
 $resourceAliases = @{
+    BoneStone = 'Bonestone'
+    KinsoulStone = 'Kinsoul'
+    LusterStone = 'Luster'
     NetherRoot = 'Nether'
     'OblivionStone Simple' = 'Oblivion'
     PsychosilkRoot = 'Psychosilk'
@@ -772,13 +776,13 @@ $timer.Add_Tick({
             }
             if (!$available.Count -and !$markerWindow.Visible) {
                 $captionText = if (!$useMetadata.Checked) {
-                    'Set a resource sector in the tray'
+                    'No direction in the deed HUD'
                 } elseif (!$logState.DeedId) {
                     'Waiting for the deed ID'
                 } elseif ($metadata.Task -and $metadata.RequestedId -eq $logState.DeedId) {
                     'Looking up deed sectors'
                 } else {
-                    'Set a resource sector in the tray'
+                    'Resource direction unavailable'
                 }
             }
         }
