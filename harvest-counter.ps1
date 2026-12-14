@@ -23,6 +23,8 @@ $resourceAliases = @{
     PsychosilkRoot = 'Psychosilk'
 }
 $deedHeartbeatPattern = [regex]'"OtherdeedId":\s*"(?<id>[0-9]{1,6})".*?"MapName":\s*"Otherdeed_P"'
+$chestPattern = [regex]'Registered MorpheusActor class BPM_OTHD_RewardChest_C\s+\(|BPM_OTHD_RewardChest\.BPM_OTHD_RewardChest_C:Check Chest Claimed Status\b'
+$landingTimestamp = [regex]'^\[(?<utc>\d{4}\.\d{2}\.\d{2}-\d{2}\.\d{2}\.\d{2}):'
 
 function Get-ResourceName([string]$name) {
     $name = $name.Replace('_', ' ')
@@ -38,15 +40,18 @@ function New-LogState {
         OnDeed = $false
         Landing = 0
         DeedId = ''
+        ChestDetected = $false
+        VisitStarted = ''
         Nodes = @{}
     }
 }
 
-function Read-HarvestLog($state, [string]$path) {
+function Read-HarvestLog($state, [string]$path, $visits = $null) {
     $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
     if (!$file) {
         $state.OnDeed = $false
         $state.DeedId = ''
+        $state.ChestDetected = $false
         return
     }
 
@@ -56,6 +61,7 @@ function Read-HarvestLog($state, [string]$path) {
         $state.Remainder = ''
         $state.OnDeed = $false
         $state.DeedId = ''
+        $state.ChestDetected = $false
         $state.Nodes.Clear()
     }
     if ($file.Length -eq $state.Offset) { return }
@@ -67,6 +73,7 @@ function Read-HarvestLog($state, [string]$path) {
         $state.Remainder = ''
         $state.OnDeed = $false
         $state.DeedId = ''
+        $state.ChestDetected = $false
         $state.Nodes.Clear()
     }
 
@@ -87,20 +94,36 @@ function Read-HarvestLog($state, [string]$path) {
         if ($line.Contains($mapLoaded)) {
             $state.OnDeed = $line.TrimEnd().EndsWith($mapLoaded + $deedMap, [StringComparison]::Ordinal)
             $state.DeedId = ''
-            if ($state.OnDeed) { $state.Landing++ }
+            $state.ChestDetected = $false
+            if ($state.OnDeed) {
+                $state.Landing++
+                $state.VisitStarted = $landingTimestamp.Match($line).Groups['utc'].Value
+            }
             $state.Nodes.Clear()
             continue
         }
         if ($state.OnDeed -and $line.Contains($browseStarted)) {
             $state.OnDeed = $false
             $state.DeedId = ''
+            $state.ChestDetected = $false
             $state.Nodes.Clear()
             continue
         }
         if (!$state.OnDeed) { continue }
+        $chestSeen = !$state.ChestDetected -and $line.Contains('BPM_OTHD_RewardChest') -and $chestPattern.IsMatch($line)
+        if ($chestSeen) {
+            $state.ChestDetected = $true
+        }
+        $deedIdentified = $false
         if ($line.Contains('ANALYTICS EVENT - Heartbeat_player')) {
             $match = $deedHeartbeatPattern.Match($line)
-            if ($match.Success) { $state.DeedId = $match.Groups['id'].Value }
+            if ($match.Success -and $state.DeedId -ne $match.Groups['id'].Value) {
+                $state.DeedId = $match.Groups['id'].Value
+                $deedIdentified = $true
+            }
+        }
+        if ($null -ne $visits -and ($deedIdentified -or $chestSeen) -and $state.DeedId -and $state.VisitStarted) {
+            $visits[$state.VisitStarted] = @{ DeedId = $state.DeedId; ChestDetected = $state.ChestDetected }
         }
         if (!$line.Contains('LogResourceHarvestPoint:')) { continue }
 
@@ -277,6 +300,7 @@ if ($InspectLog) {
     [pscustomobject]@{
         OnDeed = $logState.OnDeed
         DeedId = $logState.DeedId
+        ChestDetected = $logState.ChestDetected
         Harvestable = Count-Harvestable $logState
         ObservedNodes = $logState.Nodes.Count
         ReadyResources = Get-ReadyResources $logState
@@ -294,6 +318,7 @@ if (!$primaryInstance) {
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Net.Http
+. (Join-Path $PSScriptRoot 'chest-tracker.ps1')
 Add-Type -ReferencedAssemblies System.Drawing -Path (Join-Path $PSScriptRoot 'compass-reader.cs')
 Add-Type -ReferencedAssemblies System.Drawing -Path (Join-Path $PSScriptRoot 'resource-marker.cs')
 Add-Type -ReferencedAssemblies System.Drawing -Path (Join-Path $PSScriptRoot 'resource-hud.cs')
@@ -389,6 +414,7 @@ public sealed class DriftHarvestPanel : Control
 
     private string count = "";
     private string caption = "";
+    private string chest = "";
     private double heading = Double.NaN;
     private DriftGuideRow[] rows = new DriftGuideRow[0];
 
@@ -400,13 +426,13 @@ public sealed class DriftHarvestPanel : Control
     }
 
     public int LayoutHeight {
-        get { return HeaderHeight + (rows.Length == 0 ? 0 : ((rows.Length + 1) / 2) * RowHeight + 6); }
+        get { return HeaderHeight + (chest.Length == 0 ? 0 : RowHeight) + (rows.Length == 0 ? 0 : ((rows.Length + 1) / 2) * RowHeight + 6); }
     }
 
-    public void SetContent(string newCount, string newCaption, DriftGuideRow[] newRows, double newHeading)
+    public void SetContent(string newCount, string newCaption, DriftGuideRow[] newRows, double newHeading, string newChest)
     {
         bool changed = count != newCount || caption != newCaption || !heading.Equals(newHeading) ||
-            rows.Length != newRows.Length;
+            rows.Length != newRows.Length || chest != newChest;
         if (!changed) {
             for (int i = 0; i < rows.Length; i++) {
                 if (!rows[i].SameContent(newRows[i])) { changed = true; break; }
@@ -415,6 +441,7 @@ public sealed class DriftHarvestPanel : Control
         if (!changed) return;
         count = newCount;
         caption = newCaption;
+        chest = newChest;
         rows = newRows;
         heading = newHeading;
         Invalidate();
@@ -438,11 +465,18 @@ public sealed class DriftHarvestPanel : Control
         DrawText(graphics, count, CountFont, Ink, new RectangleF(24, 0, 194, HeaderHeight));
         DrawText(graphics, caption, CaptionFont, Secondary, new RectangleF(218, 1, 228, HeaderHeight), StringAlignment.Far);
 
+        int rowStart = HeaderHeight;
+        if (chest.Length > 0) {
+            using (GraphicsPath shape = RoundRect(new RectangleF(12, rowStart, 436, 34), 6))
+            using (SolidBrush fill = new SolidBrush(Card)) graphics.FillPath(fill, shape);
+            DrawText(graphics, chest, ResourceFont, Color.FromArgb(255, 216, 153), new RectangleF(24, rowStart, 412, 34));
+            rowStart += RowHeight;
+        }
         int columns = rows.Length > 1 ? 2 : 1;
         float rowWidth = columns == 1 ? 436f : 214f;
         for (int i = 0; i < rows.Length; i++) {
             float x = 12 + (i % columns) * (rowWidth + 8);
-            float y = HeaderHeight + (i / columns) * RowHeight;
+            float y = rowStart + (i / columns) * RowHeight;
             DrawRow(graphics, rows[i], new RectangleF(x, y, rowWidth, 36));
         }
     }
@@ -599,6 +633,26 @@ $guide = @{
 }
 $app = [Windows.Forms.ApplicationContext]::new()
 $menu = [Windows.Forms.ContextMenuStrip]::new()
+$chestHandler = [Net.Http.HttpClientHandler]::new()
+$chestHandler.UseCookies = $false
+$chestClient = [Net.Http.HttpClient]::new($chestHandler)
+$chestClient.Timeout = [TimeSpan]::FromSeconds(8)
+$chestClient.DefaultRequestHeaders.Accept.ParseAdd('application/json')
+$chests = New-ChestTracker (Join-Path $env:LOCALAPPDATA 'DriftHarvestCounter/chest-tracker.json')
+$trackerItem = $menu.Items.Add('Open Chest Tracker')
+$trackerItem.Add_Click({ Show-ChestTracker })
+$openedItem = $menu.Items.Add('Mark chest on this deed opened')
+$openedItem.Add_Click({
+    if ($openedItem.Tag -eq $logState.DeedId -and $logState.OnDeed -and $guide.DeedHudVisible) {
+        [void](Set-ChestsOpened @($logState.DeedId) $true)
+    }
+})
+$menu.Add_Opening({
+    $openedItem.Tag = $logState.DeedId
+    $openedItem.Enabled = $guide.DeedHudVisible -and $logState.OnDeed -and $logState.DeedId -and
+        !$chests.Opened.ContainsKey($logState.DeedId) -and
+        ($logState.ChestDetected -or $chests.Detected.ContainsKey($logState.DeedId) -or $chests.Active.ContainsKey($logState.DeedId))
+})
 $targetMenu = [Windows.Forms.ToolStripMenuItem]$menu.Items.Add('Set resource sector')
 $menu.Add_Opening({
     $targetMenu.DropDownItems.Clear()
@@ -643,6 +697,10 @@ $timer = [Windows.Forms.Timer]::new()
 $timer.Interval = 240
 $timer.Add_Tick({
     try {
+        Update-ChestReports
+        $visits = @{}
+        Read-HarvestLog $logState $LogPath $visits
+        Add-ChestVisits $visits
         $window = [DriftCounterWindow]::GetForegroundWindow()
         [uint32]$gameProcessId = 0
         [void][DriftCounterWindow]::GetWindowThreadProcessId($window, [ref]$gameProcessId)
@@ -657,7 +715,6 @@ $timer.Add_Tick({
             return
         }
 
-        Read-HarvestLog $logState $LogPath
         if (!$logState.OnDeed -or $logState.Landing -ne $guide.Landing) {
             $guide.Landing = $logState.Landing
             $guide.Resource = ''
@@ -825,7 +882,8 @@ $timer.Add_Tick({
             }
         }
         $displayHeading = if ($headingReady) { $heading } else { [double]::NaN }
-        $panel.SetContent($countText, $captionText, $rows.ToArray(), $displayHeading)
+        $chestText = Get-ChestLandingText $logState
+        $panel.SetContent($countText, $captionText, $rows.ToArray(), $displayHeading, $chestText)
 
         $card = [DriftResourceHud]::DeedCardBounds([Drawing.Size]::new($rect.Right, $rect.Bottom))
         $scale = $card.Width / [double][DriftHarvestPanel]::ReferenceWidth
@@ -868,6 +926,7 @@ try {
     $overlay.Dispose()
     $app.Dispose()
     $metadata.Client.Dispose()
+    $chestClient.Dispose()
     $instance.ReleaseMutex()
     $instance.Dispose()
 }

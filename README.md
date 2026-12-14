@@ -20,4 +20,20 @@ The overlay reads the game log under `%LOCALAPPDATA%\M2Development\Saved\Logs` a
 
 When the HUD leaves a harvestable resource without a direction, the fallback requests the public plot ID from the [Otherside deed metadata service](https://api.otherside.xyz/lands/37802). The request includes only the public deed number. Turn off **Find missing sectors from deed metadata** in the tray for the current session, or run the script with `-HudOnly` to start with the lookup disabled.
 
-The separate **index.html** file is an optional local Drift Watchlist. Open it in your regular browser. Any reports you choose to share can be exported and imported there.
+## Chest Tracker
+
+Right-click the tray icon and choose **Open Chest Tracker** to compare [OSWiki’s community crate reports](https://oswiki.xyz/otherside/map) with your visit and opened history. **OSWiki deeds to check** shows active reports with neither a logged landing nor a saved opened mark. **All OSWiki reports** includes visited deeds and closed reports. **All tracked deeds** also shows visits without an OSWiki report.
+
+Keep the tray app running to record landings automatically. A visit appears when the game log identifies the deed. Repeat visits increase its count. Paste your opened deed IDs into **Opened deed IDs** and choose **Mark opened**. With the box empty, the same button marks selected rows. Use **Undo opened** to correct an entry.
+
+On the surface, **Chest detected** means the game logged a reward chest for this landing. A report from OSWiki can show after the log provides the current deed ID. The game log can detect chests you already opened, so your saved history adds the **Opened by you** label. Use **Mark chest on this deed opened** in the tray or mark it in the tracker. The tracker records history by deed ID.
+
+The tracker retrieves the public crate feed at startup and every 15 minutes and keeps the last successful list for offline use. Your visits, opened list, and game sightings are stored on this PC under `%LOCALAPPDATA%\DriftHarvestCounter\chest-tracker.json`. The tracker sends no player data to OSWiki.
+
+## Drift Watchlist
+
+Open **index.html** from the Windows ZIP in your browser to save Orbit harvest-condition sightings by deed. Filter reports by condition and age, or export and import them to share with your group.
+
+![Drift Watchlist showing the sighting form and reported deeds](drift-watchlist-preview.png)
+
+The preview uses sample reports.
